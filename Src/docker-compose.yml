@@ -1,0 +1,120 @@
+version: '3.8'
+
+services:
+  # База данных PostgreSQL
+  db:
+    image: postgres:15-alpine
+    container_name: vsfarm_db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-vsfarm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vsfarm_password}
+      POSTGRES_DB: ${POSTGRES_DB:-vsfarm}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vsfarm}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - vsfarm_network
+
+  # Backend (FastAPI)
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: vsfarm_backend
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-vsfarm}:${POSTGRES_PASSWORD:-vsfarm_password}@db:5432/${POSTGRES_DB:-vsfarm}
+      SECRET_KEY: ${SECRET_KEY:-your-secret-key-change-in-production}
+      ADMIN_DEFAULT_PASSWORD: ${ADMIN_DEFAULT_PASSWORD:-admin}
+      PORTAINER_API_URL: ${PORTAINER_API_URL:-http://portainer:9000/api}
+      PORTAINER_API_KEY: ${PORTAINER_API_KEY:-}
+      DOCKER_NETWORK_NAME: ${DOCKER_NETWORK_NAME:-vsfarm_network}
+      BACKUP_STORAGE_PATH: ${BACKUP_STORAGE_PATH:-/app/backups}
+      SSH_KEYS_PATH: ${SSH_KEYS_PATH:-/app/ssh_keys}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      VSCODE_IMAGE: ${VSCODE_IMAGE:-vsfarm-vscode:latest}
+      CODESERVER_BASE_URL: ${CODESERVER_BASE_URL:-http://localhost}
+      VSCODE_PORT_MIN: ${VSCODE_PORT_MIN:-10000}
+      VSCODE_PORT_MAX: ${VSCODE_PORT_MAX:-20000}
+    volumes:
+      - backend_data:/app/data
+      - backups:/app/backups
+      - ssh_keys:/app/ssh_keys
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    networks:
+      - vsfarm_network
+
+  # Frontend (Next.js)
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: vsfarm_frontend
+    environment:
+      NEXT_PUBLIC_API_URL: http://backend:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000/api/health', (r) => {process.exit(r.statusCode === 200 ? 0 : 1)})"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    networks:
+      - vsfarm_network
+
+  # Portainer Community Edition
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: vsfarm_portainer
+    command: -H unix:///var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer_data:/data
+    ports:
+      - "9000:9000"
+      - "9443:9443"
+    networks:
+      - vsfarm_network
+    restart: unless-stopped
+
+  # VSCode Server Image Builder (builds custom image from Dockerfile)
+  # This service is only used to build the image, not to run containers
+  vscode-builder:
+    build:
+      context: ./docker
+      dockerfile: Dockerfile
+    image: vsfarm-vscode:latest
+    container_name: vsfarm_vscode_builder
+    # This service doesn't need to run, it's just for building the image
+    command: ["echo", "Image built successfully"]
+    profiles:
+      - build-only  # Only build when explicitly requested
+
+volumes:
+  postgres_data:
+  backend_data:
+  backups:
+  ssh_keys:
+  portainer_data:
+
+networks:
+  vsfarm_network:
+    driver: bridge
