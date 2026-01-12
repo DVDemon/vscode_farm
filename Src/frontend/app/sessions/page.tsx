@@ -2,7 +2,7 @@
 
 export const dynamic = 'force-dynamic'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   Container,
@@ -60,10 +60,93 @@ export default function SessionsPage() {
   const [error, setError] = useState('')
   const [filterStatus, setFilterStatus] = useState<string>('all')
   const [sortBy, setSortBy] = useState<string>('created_at')
+  const [containerReady, setContainerReady] = useState<Record<string, boolean>>({})
+  const checkingContainersRef = useRef<Record<string, boolean>>({})
+  const containerReadyRef = useRef<Record<string, boolean>>({})
 
   useEffect(() => {
     checkAuthAndLoadSessions()
   }, [])
+
+  // Sync ref with state
+  useEffect(() => {
+    containerReadyRef.current = { ...containerReady }
+  }, [containerReady])
+
+  // Check container health for running/creating sessions
+  useEffect(() => {
+    let intervalId: NodeJS.Timeout | null = null
+    
+    const checkContainerHealth = async (sessionId: string): Promise<boolean> => {
+      if (checkingContainersRef.current[sessionId]) return containerReadyRef.current[sessionId] || false
+      if (containerReadyRef.current[sessionId]) return true
+      
+      checkingContainersRef.current[sessionId] = true
+      
+      try {
+        const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+        const token = localStorage.getItem('access_token')
+        
+        const response = await fetch(`${apiUrl}/api/v1/sessions/${sessionId}/health`, {
+          headers: {
+            'Authorization': `Bearer ${token}`,
+          },
+          credentials: 'include',
+        })
+
+        if (response.ok) {
+          const data = await response.json()
+          if (data.ready) {
+            containerReadyRef.current[sessionId] = true
+            setContainerReady(prev => ({ ...prev, [sessionId]: true }))
+            return true
+          }
+        }
+      } catch (err) {
+        // Ignore errors, will retry on next interval
+      } finally {
+        delete checkingContainersRef.current[sessionId]
+      }
+      
+      return false
+    }
+
+    const checkAllSessions = async () => {
+      // Filter sessions that need checking
+      const sessionsToCheck = sessions.filter(
+        s => (s.status === 'running' || s.status === 'creating') && 
+             s.code_server_url && 
+             !containerReadyRef.current[s.id] &&
+             !checkingContainersRef.current[s.id]
+      )
+
+      if (sessionsToCheck.length === 0) {
+        // All sessions are ready or being checked, stop polling
+        if (intervalId) {
+          clearInterval(intervalId)
+          intervalId = null
+        }
+        return
+      }
+
+      // Check all sessions in parallel
+      await Promise.all(sessionsToCheck.map(session => checkContainerHealth(session.id)))
+    }
+
+    // Initial check
+    checkAllSessions()
+
+    // Set up polling interval
+    intervalId = setInterval(() => {
+      checkAllSessions()
+    }, 2000) // Check every 2 seconds
+
+    return () => {
+      if (intervalId) {
+        clearInterval(intervalId)
+      }
+    }
+  }, [sessions])
 
   const checkAuthAndLoadSessions = async () => {
     const user = await getCurrentUser()
@@ -92,6 +175,10 @@ export default function SessionsPage() {
 
       const data = await response.json()
       setSessions(data.sessions || [])
+      
+      // Reset container ready status when sessions are reloaded
+      setContainerReady({})
+      containerReadyRef.current = {}
     } catch (err: any) {
       setError(err.message || 'Ошибка загрузки сессий')
     } finally {
@@ -131,6 +218,30 @@ export default function SessionsPage() {
       loadSessions()
     } catch (err: any) {
       alert(err.message || 'Ошибка остановки сессии')
+    }
+  }
+
+  const handleRestoreSession = async (sessionId: string) => {
+    try {
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+      const token = localStorage.getItem('access_token')
+      
+      const response = await fetch(`${apiUrl}/api/v1/sessions/${sessionId}/restore`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+        },
+        credentials: 'include',
+      })
+
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.detail || 'Ошибка восстановления сессии')
+      }
+
+      loadSessions()
+    } catch (err: any) {
+      alert(err.message || 'Ошибка восстановления сессии')
     }
   }
 
@@ -340,15 +451,28 @@ export default function SessionsPage() {
                         </>
                       )}
                     </Box>
+                    {(session.status === 'running' || session.status === 'creating') && session.code_server_url && (
+                      <Box sx={{ width: '100%', mb: 1 }}>
+                        {!containerReady[session.id] ? (
+                          <>
+                            <LinearProgress sx={{ mb: 1 }} />
+                            <Typography variant="caption" color="text.secondary">
+                              Запуск контейнера...
+                            </Typography>
+                          </>
+                        ) : null}
+                      </Box>
+                    )}
                   </CardContent>
                   <CardActions>
-                    {session.status === 'running' && session.code_server_url && (
+                    {(session.status === 'running' || session.status === 'creating') && session.code_server_url && (
                       <Button
                         size="small"
                         variant="contained"
                         color="success"
                         startIcon={<OpenInNew />}
                         onClick={() => handleOpenSession(session.id, session.code_server_url)}
+                        disabled={!containerReady[session.id]}
                       >
                         Открыть в VS Code
                       </Button>
@@ -362,6 +486,17 @@ export default function SessionsPage() {
                         onClick={() => handleStopSession(session.id)}
                       >
                         Остановить
+                      </Button>
+                    )}
+                    {session.status === 'stopped' && (
+                      <Button
+                        size="small"
+                        variant="contained"
+                        color="success"
+                        startIcon={<PlayArrow />}
+                        onClick={() => handleRestoreSession(session.id)}
+                      >
+                        Восстановить
                       </Button>
                     )}
                     {(session.status === 'stopped' || session.status === 'error') && (

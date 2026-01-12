@@ -2,7 +2,7 @@
 
 export const dynamic = 'force-dynamic'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { useRouter, useParams } from 'next/navigation'
 import {
   Container,
@@ -31,6 +31,7 @@ import {
   OpenInNew,
   Download,
   Delete,
+  PlayArrow,
 } from '@mui/icons-material'
 import { getCurrentUser } from '../../../lib/api'
 import { ThemeToggle } from '../../../components/ThemeToggle'
@@ -59,10 +60,74 @@ export default function SessionDetailPage() {
   const [downloading, setDownloading] = useState(false)
   const [showDownloadDialog, setShowDownloadDialog] = useState(false)
   const [downloadPath, setDownloadPath] = useState('')
+  const [containerReady, setContainerReady] = useState(false)
+  const checkingContainerRef = useRef(false)
 
   useEffect(() => {
     checkAuthAndLoadSession()
   }, [sessionId])
+
+  // Check container health for running/creating sessions
+  useEffect(() => {
+    if (!session || !session.code_server_url) return
+    if (session.status !== 'running' && session.status !== 'creating') return
+    if (containerReady) return
+
+    let intervalId: NodeJS.Timeout | null = null
+
+    const checkContainerHealth = async () => {
+      if (checkingContainerRef.current) return false
+      checkingContainerRef.current = true
+      let isReady = false
+      
+      try {
+        const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+        const token = localStorage.getItem('access_token')
+        
+        const response = await fetch(`${apiUrl}/api/v1/sessions/${sessionId}/health`, {
+          headers: {
+            'Authorization': `Bearer ${token}`,
+          },
+          credentials: 'include',
+        })
+
+        if (response.ok) {
+          const data = await response.json()
+          isReady = data.ready
+          if (isReady) {
+            setContainerReady(true)
+          }
+        }
+      } catch (err) {
+        // Ignore errors, will retry on next interval
+        isReady = false
+      } finally {
+        checkingContainerRef.current = false
+      }
+      
+      return isReady
+    }
+
+    // Initial check
+    checkContainerHealth().then(isReady => {
+      if (isReady) return // Container is ready, no need for interval
+      
+      // Set up polling interval if container is not ready yet
+      intervalId = setInterval(async () => {
+        const isReady = await checkContainerHealth()
+        if (isReady && intervalId) {
+          clearInterval(intervalId)
+          intervalId = null
+        }
+      }, 2000) // Check every 2 seconds
+    })
+
+    return () => {
+      if (intervalId) {
+        clearInterval(intervalId)
+      }
+    }
+  }, [session?.id, session?.status, session?.code_server_url, sessionId])
 
   const checkAuthAndLoadSession = async () => {
     const user = await getCurrentUser()
@@ -91,6 +156,8 @@ export default function SessionDetailPage() {
 
       const data = await response.json()
       setSession(data)
+      // Reset container ready status when session is reloaded
+      setContainerReady(false)
     } catch (err: any) {
       setError(err.message || 'Ошибка загрузки сессии')
     } finally {
@@ -130,6 +197,34 @@ export default function SessionDetailPage() {
       alert(err.message || 'Ошибка скачивания')
     } finally {
       setDownloading(false)
+    }
+  }
+
+  const handleRestore = async () => {
+    if (!session) return
+
+    try {
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+      const token = localStorage.getItem('access_token')
+      
+      const response = await fetch(`${apiUrl}/api/v1/sessions/${sessionId}/restore`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+        },
+        credentials: 'include',
+      })
+
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.detail || 'Ошибка восстановления сессии')
+      }
+
+      // Reload session data and reset container ready status
+      setContainerReady(false)
+      loadSession()
+    } catch (err: any) {
+      alert(err.message || 'Ошибка восстановления сессии')
     }
   }
 
@@ -322,16 +417,27 @@ export default function SessionDetailPage() {
                   Действия
                 </Typography>
                 <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                  {session.status === 'running' && session.code_server_url && (
-                    <Button
-                      variant="contained"
-                      color="success"
-                      fullWidth
-                      startIcon={<OpenInNew />}
-                      onClick={() => window.open(session.code_server_url!, '_blank')}
-                    >
-                      Открыть в VS Code
-                    </Button>
+                  {(session.status === 'running' || session.status === 'creating') && session.code_server_url && (
+                    <>
+                      {!containerReady && (
+                        <Box sx={{ width: '100%', mb: 1 }}>
+                          <LinearProgress sx={{ mb: 1 }} />
+                          <Typography variant="caption" color="text.secondary">
+                            Запуск контейнера...
+                          </Typography>
+                        </Box>
+                      )}
+                      <Button
+                        variant="contained"
+                        color="success"
+                        fullWidth
+                        startIcon={<OpenInNew />}
+                        onClick={() => window.open(session.code_server_url!, '_blank')}
+                        disabled={!containerReady}
+                      >
+                        Открыть в VS Code
+                      </Button>
+                    </>
                   )}
                   <Button
                     variant="contained"
@@ -341,6 +447,17 @@ export default function SessionDetailPage() {
                   >
                     Скачать проект
                   </Button>
+                  {session.status === 'stopped' && (
+                    <Button
+                      variant="contained"
+                      color="success"
+                      fullWidth
+                      startIcon={<PlayArrow />}
+                      onClick={handleRestore}
+                    >
+                      Восстановить сессию
+                    </Button>
+                  )}
                   {(session.status === 'stopped' || session.status === 'error') && (
                     <Button
                       variant="outlined"

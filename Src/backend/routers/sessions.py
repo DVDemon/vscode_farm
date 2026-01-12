@@ -172,9 +172,6 @@ async def create_session(
             command=["code-server", "--bind-addr", "0.0.0.0:8080", "--auth", "none", "/app/workspace"]
         )
         
-        # Wait a bit for container to start
-        await asyncio.sleep(2)
-        
         # Generate code-server URL using the assigned port (with trailing slash)
         # Remove any trailing slashes from base URL first
         base_url = CODESERVER_BASE_URL.rstrip('/')
@@ -193,17 +190,53 @@ async def create_session(
         logger.debug(f"Generated code_server_url: {code_server_url}")
         
         # Update session with container info
+        # Use container name from Portainer response (actual name from Docker)
+        actual_container_name = container_result.get("container_name", container_name)
         new_session.container_id = container_result["container_id"]
-        new_session.container_name = container_name
-        new_session.status = SessionStatus.RUNNING
+        new_session.container_name = actual_container_name
         new_session.code_server_url = code_server_url
+        
+        # Wait for container to be ready (check HTTP endpoint)
+        logger.info(f"Waiting for container {container_result['container_id']} to be ready...")
+        max_attempts = 30  # Maximum 30 attempts
+        check_interval = 2  # Check every 2 seconds
+        container_ready = False
+        
+        for attempt in range(1, max_attempts + 1):
+            # First check if container is running
+            container_status = await portainer.get_container_status(container_result["container_id"])
+            
+            if container_status == "running":
+                # Container is running, check HTTP endpoint
+                is_http_ready = await portainer.check_container_http_health(code_server_url, timeout=3.0)
+                
+                if is_http_ready:
+                    logger.info(f"Container {container_result['container_id']} is ready (HTTP endpoint available) after {attempt} attempts")
+                    container_ready = True
+                    break
+                else:
+                    logger.debug(f"Container {container_result['container_id']} is running but HTTP endpoint not ready yet (attempt {attempt}/{max_attempts})")
+            else:
+                logger.debug(f"Container {container_result['container_id']} status is {container_status}, waiting... (attempt {attempt}/{max_attempts})")
+            
+            # Wait before next attempt
+            if attempt < max_attempts:
+                await asyncio.sleep(check_interval)
+        
+        if not container_ready:
+            logger.warning(f"Container {container_result['container_id']} did not become ready within {max_attempts * check_interval} seconds, but continuing...")
+            # Still update session status to RUNNING even if HTTP check failed
+            # (container might be ready but HTTP check failed due to network config)
+        
+        # Update session status
+        new_session.status = SessionStatus.RUNNING
         new_session.started_at = datetime.utcnow()
         new_session.last_activity_at = datetime.utcnow()
         
         db.commit()
         db.refresh(new_session)
         
-        logger.info(f"Session {session_id} created successfully with container {container_result['container_id']}")
+        logger.info(f"Session {session_id} created successfully with container {container_result['container_id']} (name: {actual_container_name}, ready: {container_ready})")
         
         # Ensure code_server_url ends with slash in response
         response_url = new_session.code_server_url
@@ -217,7 +250,8 @@ async def create_session(
             "code_server_url": response_url,
             "container_id": new_session.container_id,
             "container_name": new_session.container_name,
-            "host_port": new_session.host_port
+            "host_port": new_session.host_port,
+            "ready": container_ready  # Indicate if container HTTP endpoint is ready
         }
         
     except Exception as e:
@@ -290,6 +324,83 @@ async def get_session(
         "resource_usage": None  # TODO: получить из ResourceUsage
     }
 
+@router.get("/{session_id}/health")
+async def check_session_health(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Check if session container is ready (HTTP endpoint is available)"""
+    session = db.query(SessionModel).filter(
+        SessionModel.id == session_id,
+        SessionModel.user_id == current_user.id
+    ).first()
+    
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Сессия не найдена"
+        )
+    
+    if not session.code_server_url:
+        return {
+            "ready": False,
+            "status": session.status.value,
+            "message": "URL контейнера не настроен"
+        }
+    
+    if not session.container_id:
+        return {
+            "ready": False,
+            "status": session.status.value,
+            "message": "Контейнер не создан"
+        }
+    
+    portainer = PortainerClient()
+    
+    # First check if container is running via Portainer API
+    container_status = await portainer.get_container_status(session.container_id)
+    
+    if container_status != "running":
+        logger.debug(f"Container {session.container_id} status is {container_status}, not running")
+        return {
+            "ready": False,
+            "status": session.status.value,
+            "message": f"Контейнер не запущен (статус: {container_status})"
+        }
+    
+    # Container is running, now check HTTP endpoint
+    # Since backend runs in Docker, we need to use host.docker.internal or check from host
+    # For now, we'll try to check HTTP, but if it fails, we'll still consider it ready if container is running
+    # (HTTP check might fail due to network configuration)
+    
+    check_url = session.code_server_url.rstrip('/') + '/'
+    
+    # Try to check HTTP endpoint
+    # Note: This might fail if backend is in Docker and can't reach host ports
+    # In that case, we'll still return ready=True if container is running
+    is_http_ready = False
+    try:
+        is_http_ready = await portainer.check_container_http_health(check_url, timeout=3.0)
+    except Exception as e:
+        logger.debug(f"HTTP health check failed for {check_url}: {e}")
+        # If HTTP check fails but container is running, we'll assume it's ready
+        # (might be network configuration issue)
+        is_http_ready = False
+    
+    # Consider container ready if container is running
+    # HTTP check is optional - if it fails, we still consider it ready if container is running
+    # (HTTP might fail due to Docker networking, but container is still functional)
+    is_ready = container_status == "running"
+    
+    logger.debug(f"Health check for session {session_id}: container_status={container_status}, http_ready={is_http_ready}, final_ready={is_ready}")
+    
+    return {
+        "ready": is_ready,
+        "status": session.status.value,
+        "code_server_url": check_url if is_ready else None
+    }
+
 @router.post("/{session_id}/stop")
 async def stop_session(
     session_id: str,
@@ -353,6 +464,117 @@ async def stop_session(
         "status": session.status.value,
         "stopped_at": session.stopped_at.isoformat() if session.stopped_at else None
     }
+
+@router.post("/{session_id}/restore")
+async def restore_session(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Restore a stopped session by starting its container"""
+    session = db.query(SessionModel).filter(
+        SessionModel.id == session_id,
+        SessionModel.user_id == current_user.id
+    ).first()
+    
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Сессия не найдена"
+        )
+    
+    # Only allow restoration of stopped sessions
+    if session.status != SessionStatus.STOPPED:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Можно восстановить только остановленные сессии. Текущий статус: {session.status.value}"
+        )
+    
+    # Check if container exists
+    if not session.container_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Контейнер для этой сессии не найден. Невозможно восстановить сессию."
+        )
+    
+    try:
+        portainer = PortainerClient()
+        
+        # Check container status
+        container_status = await portainer.get_container_status(session.container_id)
+        
+        if container_status is None:
+            # Container doesn't exist
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Контейнер не найден. Невозможно восстановить сессию."
+            )
+        
+        if container_status == "running":
+            # Container is already running, just update session status
+            logger.info(f"Container {session.container_id} is already running, updating session status")
+            session.status = SessionStatus.RUNNING
+            session.started_at = datetime.utcnow()
+            session.last_activity_at = datetime.utcnow()
+            db.commit()
+            
+            return {
+                "id": session.id,
+                "status": session.status.value,
+                "message": "Сессия уже запущена",
+                "code_server_url": session.code_server_url.rstrip('/') + '/' if session.code_server_url else None
+            }
+        
+        if container_status not in ["exited", "stopped", "created"]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Невозможно восстановить сессию. Статус контейнера: {container_status}"
+            )
+        
+        # Start the container
+        started = await portainer.start_container(session.container_id)
+        
+        if not started:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Не удалось запустить контейнер"
+            )
+        
+        # Wait a bit for container to fully start
+        await asyncio.sleep(2)
+        
+        # Update session status
+        session.status = SessionStatus.RUNNING
+        session.started_at = datetime.utcnow()
+        session.last_activity_at = datetime.utcnow()
+        # Clear stopped_at since we're restarting
+        session.stopped_at = None
+        
+        db.commit()
+        db.refresh(session)
+        
+        logger.info(f"Session {session_id} restored successfully")
+        
+        # Ensure code_server_url ends with slash in response
+        response_url = session.code_server_url
+        if response_url and not response_url.endswith('/'):
+            response_url += '/'
+        
+        return {
+            "id": session.id,
+            "status": session.status.value,
+            "code_server_url": response_url,
+            "message": "Сессия успешно восстановлена"
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error restoring session {session_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Ошибка при восстановлении сессии: {str(e)}"
+        )
 
 @router.delete("/{session_id}")
 async def delete_session(

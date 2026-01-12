@@ -100,3 +100,29 @@ export function logout() {
   localStorage.removeItem('access_token')
   window.location.href = '/login'
 }
+
+export async function restoreSession(sessionId: string): Promise<{
+  id: string
+  status: string
+  code_server_url: string | null
+  message: string
+}> {
+  const token = localStorage.getItem('access_token')
+  
+  const response = await fetch(`${API_URL}/api/v1/sessions/${sessionId}/restore`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    credentials: 'include',
+  })
+
+  const data = await response.json()
+
+  if (!response.ok) {
+    throw new Error(data.detail || data.message || 'Ошибка при восстановлении сессии')
+  }
+
+  return data
+}

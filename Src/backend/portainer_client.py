@@ -178,17 +178,47 @@ class PortainerClient:
                                 # Continue anyway - container is running on default bridge network
                         
                         logger.info(f"Container {container_name} started successfully")
+                        
+                        # Get actual container name from Portainer API
+                        actual_container_name = container_name
+                        try:
+                            container_info = await self.get_container_info(container_id)
+                            if container_info:
+                                # Extract name from container info
+                                # Docker API returns Names as a list like ["/container_name"]
+                                names = container_info.get("Names", [])
+                                if names:
+                                    # Remove leading slash if present
+                                    actual_container_name = names[0].lstrip('/')
+                                    logger.debug(f"Got actual container name from Portainer: {actual_container_name}")
+                        except Exception as e:
+                            logger.warning(f"Failed to get container name from Portainer, using provided name: {e}")
+                            # Use provided name as fallback
+                        
                         return {
                             "container_id": container_id,
-                            "container_name": container_name,
+                            "container_name": actual_container_name,
                             "status": "running"
                         }
                     else:
                         logger.warning(f"Container created but failed to start: {start_response.status_code} - {start_response.text}")
+                        
+                        # Get actual container name from Portainer API even if start failed
+                        actual_container_name = container_name
+                        try:
+                            container_info = await self.get_container_info(container_id)
+                            if container_info:
+                                names = container_info.get("Names", [])
+                                if names:
+                                    actual_container_name = names[0].lstrip('/')
+                                    logger.debug(f"Got actual container name from Portainer: {actual_container_name}")
+                        except Exception as e:
+                            logger.warning(f"Failed to get container name from Portainer, using provided name: {e}")
+                        
                         # Even if start failed, return container info - it might be started manually later
                         return {
                             "container_id": container_id,
-                            "container_name": container_name,
+                            "container_name": actual_container_name,
                             "status": "created",
                             "error": f"Failed to start container: {start_response.text}"
                         }
@@ -325,6 +355,92 @@ class PortainerClient:
                     return False
         except Exception as e:
             logger.warning(f"Error connecting container to network: {e}")
+            return False
+    
+    async def start_container(self, container_id: str) -> bool:
+        """Start a stopped container via Portainer API"""
+        token = await self._get_auth_token()
+        headers = self._get_headers()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        
+        url = f"{self.api_url}/endpoints/{self.endpoint_id}/docker/containers/{container_id}/start"
+        
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.post(url, headers=headers)
+                # Portainer API may return 200, 204, or 304 (not modified) for successful start
+                if response.status_code in [200, 204, 304]:
+                    logger.info(f"Container {container_id} started successfully")
+                    return True
+                else:
+                    logger.warning(f"Failed to start container {container_id}: HTTP {response.status_code} - {response.text}")
+                    return False
+        except Exception as e:
+            logger.error(f"Error starting container {container_id}: {e}")
+            return False
+    
+    async def get_container_status(self, container_id: str) -> Optional[str]:
+        """Get container status (running, stopped, exited, etc.)"""
+        container_info = await self.get_container_info(container_id)
+        if container_info:
+            # Docker API returns State.Status field
+            state = container_info.get("State", {})
+            return state.get("Status")
+        return None
+    
+    async def check_container_http_health(self, url: str, timeout: float = 5.0) -> bool:
+        """
+        Check if container HTTP endpoint is available and responding
+        
+        Args:
+            url: Full URL to check (e.g., http://localhost:8080/)
+            timeout: Request timeout in seconds
+            
+        Returns:
+            True if endpoint is available, False otherwise
+        """
+        try:
+            # If running in Docker, replace localhost with host.docker.internal
+            # This allows backend container to access host ports
+            import os
+            if os.getenv("DOCKER_ENV") or os.path.exists("/.dockerenv"):
+                # We're in Docker, try host.docker.internal first
+                if "localhost" in url or "127.0.0.1" in url:
+                    # Replace localhost with host.docker.internal
+                    url_host = url.replace("http://localhost", "http://host.docker.internal")
+                    url_host = url_host.replace("http://127.0.0.1", "http://host.docker.internal")
+                    
+                    try:
+                        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                            response = await client.get(url_host, allow_redirects=True)
+                            if response.status_code in [200, 301, 302, 307, 308]:
+                                logger.debug(f"Container HTTP endpoint {url_host} is available (status: {response.status_code})")
+                                return True
+                    except Exception as e:
+                        logger.debug(f"Failed to check via host.docker.internal: {e}, trying original URL")
+                        # Fall through to try original URL
+            
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                # Try to access the root endpoint
+                # Code-server typically responds with 200 or redirects
+                response = await client.get(url, allow_redirects=True)
+                # Accept 200, 301, 302, 307, 308 as valid responses
+                # (code-server might redirect or return 200)
+                if response.status_code in [200, 301, 302, 307, 308]:
+                    logger.debug(f"Container HTTP endpoint {url} is available (status: {response.status_code})")
+                    return True
+                else:
+                    logger.debug(f"Container HTTP endpoint {url} returned status {response.status_code}")
+                    return False
+        except httpx.TimeoutException:
+            logger.debug(f"Container HTTP endpoint {url} timeout after {timeout}s")
+            return False
+        except httpx.ConnectError:
+            logger.debug(f"Container HTTP endpoint {url} connection error")
+            return False
+        except Exception as e:
+            logger.debug(f"Container HTTP endpoint {url} check failed: {e}")
             return False
     
     async def remove_container(self, container_id: str) -> bool:
